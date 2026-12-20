@@ -58,18 +58,6 @@
       "Routes": ["D34", "D36v1"]
     }
   },
-  "NextBusService.svc/json/jPredictions": {
-    "Predictions": [
-      {
-        "Minutes": 3,
-        "RouteID": "D34",
-        "DirectionText": "East to Union Station",
-        "DirectionNum": 0,
-        "VehicleID": "1234",
-        "TripID": "fixture"
-      }
-    ]
-  },
   "TrainPositions/StandardRoutes": {
     "StandardRoutes": [
       {
