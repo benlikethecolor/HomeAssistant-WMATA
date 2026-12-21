@@ -15,6 +15,7 @@ from typing import Any
 import aiohttp
 
 from .alerts import bus_alert, rail_alert, unit_outage
+from .bus_feed import arrivals_by_stop, bus_headsigns, predictions
 from .const import URL
 from .schedules import ZONE, RailSchedule
 
@@ -52,6 +53,12 @@ class RequestState:
     alerts: dict[str, tuple[float, list]] = field(default_factory=dict)
     alerts_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     alert_checks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    bus_arrivals: dict[str, list[dict]] | None = None
+    bus_arrivals_expiry: float = 0
+    bus_arrivals_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    headsigns: dict[str, str] = field(default_factory=dict)
+    headsigns_expiry: float = 0
+    headsigns_task: asyncio.Task | None = None
 
 
 class WmataApi:
@@ -200,26 +207,46 @@ class WmataApi:
             self._state.rail_times_expiry = now + 86400
             return times
 
-    async def _download_rail_schedule(self):
+    async def _download(self, path: str, what: str, limit: int, timeout: int):
         # Take a turn in the request queue, then let go of it. The download can
         # run for many seconds and must not hold up every station's polling.
         async with self._state.lock:
             await self._pace()
         try:
             async with self.session.get(
-                f"{URL}/gtfs/rail-gtfs-static.zip",
+                f"{URL}/{path}",
                 headers=self.headers,
-                timeout=aiohttp.ClientTimeout(total=40),
+                timeout=aiohttp.ClientTimeout(total=timeout),
             ) as response:
                 self._check_status(response)
                 data = bytearray()
                 async for chunk in response.content.iter_chunked(65536):
                     data.extend(chunk)
-                    if len(data) > 20000000:
-                        raise APIConnectionError("Rail timetable exceeds size limit")
+                    if len(data) > limit:
+                        raise APIConnectionError(f"{what} exceeds size limit")
                 return bytes(data)
         except (aiohttp.ClientError, TimeoutError, ValueError) as err:
-            raise APIConnectionError("Unable to download rail timetable") from err
+            raise APIConnectionError(f"Unable to download {what.lower()}") from err
+
+    async def _download_rail_schedule(self):
+        return await self._download(
+            "gtfs/rail-gtfs-static.zip", "Rail timetable", 20000000, 40
+        )
+
+    async def _download_bus_feed(self):
+        return await self._download(
+            "gtfs/bus-gtfsrt-tripupdates.pb", "Bus arrivals", 10000000, 20
+        )
+
+    async def _download_bus_timetable(self):
+        return await self._download(
+            "gtfs/bus-gtfs-static.zip", "Bus timetable", 100000000, 120
+        )
+
+    async def _in_executor(self, func, *args):
+        if self._hass is not None:
+            return await self._hass.async_add_executor_job(func, *args)
+        return await asyncio.to_thread(func, *args)
 
     def rail_schedule_ready(self) -> bool:
         """Whether today's timetable is already in memory."""
@@ -361,10 +388,65 @@ class WmataApi:
         )
 
     async def buses(self, stop: str) -> list[dict[str, Any]]:
-        return self._items(
-            await self.get("NextBusService.svc/json/jPredictions", StopID=stop),
-            "Predictions",
+        """Arrivals at a stop, in jPredictions' shape, from the GTFS-Realtime feed."""
+        arrivals = await self.bus_arrivals()
+        return predictions(
+            arrivals.get(stop, []),
+            self.bus_headsigns_nowait(),
+            datetime.now(UTC).timestamp(),
         )
+
+    async def bus_arrivals(self) -> dict[str, list[dict]]:
+        """Every stop's arrivals; one download serves all stops for 20 seconds."""
+        async with self._state.bus_arrivals_lock:
+            now = asyncio.get_running_loop().time()
+            if self._state.bus_arrivals is not None and now < (
+                self._state.bus_arrivals_expiry
+            ):
+                return self._state.bus_arrivals
+            content = await self._download_bus_feed()
+            try:
+                arrivals = await self._in_executor(arrivals_by_stop, content)
+            except ValueError as err:
+                raise APIConnectionError("Unable to read bus arrivals") from err
+            self._state.bus_arrivals = arrivals
+            self._state.bus_arrivals_expiry = now + 20
+            return arrivals
+
+    def bus_headsigns_nowait(self) -> dict[str, str]:
+        """Trip headsigns, refreshed daily in the background; empty until loaded."""
+        state = self._state
+        loop = asyncio.get_running_loop()
+        idle = state.headsigns_task is None or state.headsigns_task.done()
+        if idle and loop.time() >= state.headsigns_expiry:
+            # Retry a failed download after five minutes, not on every poll.
+            state.headsigns_expiry = loop.time() + 300
+            if self._hass is not None:
+                state.headsigns_task = self._hass.async_create_background_task(
+                    self._load_headsigns(), "wmata bus timetable cache"
+                )
+            else:
+                state.headsigns_task = asyncio.create_task(self._load_headsigns())
+        return state.headsigns
+
+    async def _load_headsigns(self):
+        try:
+            content = await self._download_bus_timetable()
+            headsigns = await self._in_executor(bus_headsigns, content)
+        except (
+            APIAuthError,
+            APIConnectionError,
+            ValueError,
+            KeyError,
+            OSError,
+            UnicodeError,
+            zipfile.BadZipFile,
+            csv.Error,
+        ):
+            # Arrivals still show; the destination fills in on a later try.
+            return
+        self._state.headsigns = headsigns
+        self._state.headsigns_expiry = asyncio.get_running_loop().time() + 86400
 
     async def nearby_stops(
         self, latitude: float, longitude: float, radius: int

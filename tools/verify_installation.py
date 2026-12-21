@@ -2,10 +2,12 @@
 
 import argparse
 import asyncio
+import importlib.util
 import json
 import logging
 import sys
 import tempfile
+import time
 import zipfile
 from inspect import signature, unwrap
 from pathlib import Path
@@ -43,6 +45,22 @@ async def verify(scenario):
         hass = HomeAssistant(folder)
         loader.async_setup(hass)
         fixture = json.loads((ROOT / "tests/fixtures/wmata_api.json").read_text())
+        # By path: HA images ship an unrelated top-level "tests" package.
+        spec = importlib.util.spec_from_file_location(
+            "gtfs_rt", ROOT / "tests/gtfs_rt.py"
+        )
+        gtfs_rt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gtfs_rt)
+
+        bus_feed = gtfs_rt.feed(
+            gtfs_rt.trip(
+                "fixture",
+                "D34",
+                [gtfs_rt.stop("1001051", arrival=int(time.time()) + 180)],
+                direction=0,
+                vehicle="1234",
+            )
+        )
         import custom_components.wmata
         from custom_components.wmata.api import APIConnectionError, WmataApi
 
@@ -101,6 +119,12 @@ async def verify(scenario):
                 patch.object(
                     WmataApi,
                     "_download_rail_schedule",
+                    side_effect=APIConnectionError("Timetable not in fixture"),
+                ),
+                patch.object(WmataApi, "_download_bus_feed", return_value=bus_feed),
+                patch.object(
+                    WmataApi,
+                    "_download_bus_timetable",
                     side_effect=APIConnectionError("Timetable not in fixture"),
                 ),
             ):

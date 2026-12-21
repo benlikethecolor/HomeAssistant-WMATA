@@ -23,15 +23,15 @@ def api_key() -> str:
     return key.strip()
 
 
-def get(path: str, **params: str) -> dict:
-    """Fetch one endpoint as JSON, exiting with a readable message on failure."""
+def download(path: str, **params: str) -> bytes:
+    """Fetch one endpoint's raw body, exiting with a readable message on failure."""
     url = f"{URL}/{path}"
     if params:
         url += "?" + urllib.parse.urlencode(params)
     request = urllib.request.Request(url, headers={"api_key": api_key()})
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
-            return json.load(response)
+            return response.read()
     except urllib.error.HTTPError as err:
         if err.code in (401, 403):
             sys.exit("WMATA rejected the API key. Check your developer subscription.")
@@ -40,6 +40,12 @@ def get(path: str, **params: str) -> dict:
         sys.exit(f"WMATA returned HTTP {err.code} for {path}.")
     except (urllib.error.URLError, TimeoutError) as err:
         sys.exit(f"Couldn't reach WMATA: {err}")
+
+
+def get(path: str, **params: str) -> dict:
+    """Fetch one endpoint as JSON."""
+    try:
+        return json.loads(download(path, **params))
     except ValueError:
         sys.exit(f"WMATA returned something other than JSON for {path}.")
 
